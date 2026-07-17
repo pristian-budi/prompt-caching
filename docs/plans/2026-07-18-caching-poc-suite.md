@@ -304,6 +304,16 @@ def test_dose_safety_invariant_both_levels():
         b = normalize_input({"drug": "sildenafil 100mg"}, level=lvl)
         assert a != b, f"dose collapsed under {lvl}"
 
+def test_aggressive_preserves_decimal_dose():
+    a = normalize_input({"drug": "sildenafil 1.5mg"}, level="aggressive")
+    b = normalize_input({"drug": "sildenafil 15mg"}, level="aggressive")
+    assert a != b  # decimal point must survive — 10x dose difference
+
+def test_aggressive_preserves_thousands_separator():
+    a = normalize_input({"drug": "amoxicillin 1,500mg"}, level="aggressive")
+    b = normalize_input({"drug": "amoxicillin 1500mg"}, level="aggressive")
+    assert a != b
+
 def test_dict_key_order_canonical():
     a = normalize_input({"a": "x", "b": "y"}, level="light")
     b = normalize_input({"b": "y", "a": "x"}, level="light")
@@ -329,7 +339,7 @@ import re
 from typing import Any
 
 _WS = re.compile(r"\s+")
-_PUNCT = re.compile(r"[^\w\s]")
+_PUNCT = re.compile(r"[^\w\s.,]")   # keep '.' and ',' so decimal/grouped doses never merge
 _UNIT_SPACE = re.compile(r"(\d)\s+(mg|ml|mcg|g|iu|unit)\b")
 
 
