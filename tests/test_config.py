@@ -1,5 +1,4 @@
 # tests/test_config.py
-import os
 from poc_common.config import get_settings
 
 def test_defaults(monkeypatch):

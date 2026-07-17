@@ -31,3 +31,13 @@ def test_list_order_preserved():
     a = normalize_input({"rx": ["a", "b"]}, level="light")
     b = normalize_input({"rx": ["b", "a"]}, level="light")
     assert a != b  # prescription order may be significant — never reorder lists
+
+def test_aggressive_preserves_decimal_dose():
+    a = normalize_input({"drug": "sildenafil 1.5mg"}, level="aggressive")
+    b = normalize_input({"drug": "sildenafil 15mg"}, level="aggressive")
+    assert a != b  # decimal point must survive — 10x dose difference
+
+def test_aggressive_preserves_thousands_separator():
+    a = normalize_input({"drug": "amoxicillin 1,500mg"}, level="aggressive")
+    b = normalize_input({"drug": "amoxicillin 1500mg"}, level="aggressive")
+    assert a != b

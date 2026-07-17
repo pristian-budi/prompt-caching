@@ -9,7 +9,7 @@ def test_namespaced_key_shape():
     k = namespaced_key("tenantA", "v3", "gemini-2.5-flash-lite", "deadbeef")
     assert k == "tenantA:v3:gemini-2.5-flash-lite:deadbeef"
 
-def test_requirement_hash_order_independent_logic_sensitive():
+def test_requirement_hash_stable_and_logic_sensitive():
     a = requirement_hash(["r1", "r2"], "AND")
     b = requirement_hash(["r1", "r2"], "AND")
     c = requirement_hash(["r1", "r2"], "OR")

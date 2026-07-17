@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 _WS = re.compile(r"\s+")
-_PUNCT = re.compile(r"[^\w\s]")
+_PUNCT = re.compile(r"[^\w\s.,]")   # keep '.' and ',' so decimal/grouped doses never merge
 _UNIT_SPACE = re.compile(r"(\d)\s+(mg|ml|mcg|g|iu|unit)\b")
 
 
