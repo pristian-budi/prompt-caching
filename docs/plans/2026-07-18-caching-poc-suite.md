@@ -339,7 +339,7 @@ import re
 from typing import Any
 
 _WS = re.compile(r"\s+")
-_PUNCT = re.compile(r"[^\w\s.,]")   # keep '.' and ',' so decimal/grouped doses never merge
+_PUNCT = re.compile(r"[^\w\s.,+-]")  # keep . , + - so decimal doses AND clinical signs (+/-) never merge; aggressive is exploratory-only, never determination-safe
 _UNIT_SPACE = re.compile(r"(\d)\s+(mg|ml|mcg|g|iu|unit)\b")
 
 
