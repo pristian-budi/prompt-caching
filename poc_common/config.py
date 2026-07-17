@@ -22,7 +22,7 @@ class Settings:
 def get_settings() -> Settings:
     return Settings(
         database_url=os.environ.get(
-            "DATABASE_URL", "postgresql://poc:poc@localhost:5433/caching_poc"
+            "DATABASE_URL", "postgresql://poc:poc@127.0.0.1:5433/caching_poc"
         ),
         gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
         model_primary=os.environ.get("MODEL_PRIMARY", "gemini-2.5-flash-lite"),
