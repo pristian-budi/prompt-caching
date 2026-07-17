@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 _WS = re.compile(r"\s+")
-_PUNCT = re.compile(r"[^\w\s.,]")   # keep '.' and ',' so decimal/grouped doses never merge
+_PUNCT = re.compile(r"[^\w\s.,+-]")   # keep . , + - so decimal doses AND clinical signs (+/-, gram±, Rh±) never merge
 _UNIT_SPACE = re.compile(r"(\d)\s+(mg|ml|mcg|g|iu|unit)\b")
 
 
@@ -26,6 +26,9 @@ def _norm(v: Any, level: str) -> Any:
     return v
 
 
+# NOTE: only `light` normalization is safe on a determination path. `aggressive`
+# strips other punctuation (e.g. < > % /) that can be clinically meaningful, so it
+# is an EXPLORATORY hit-rate lever only — never gate a determination on it.
 def normalize_input(payload: dict[str, Any], level: str = "light") -> str:
     """Canonical string form of a payload. `level`: 'light' | 'aggressive'.
     Numbers are never altered → dose/laterality/with-without always survive."""

@@ -41,3 +41,13 @@ def test_aggressive_preserves_thousands_separator():
     a = normalize_input({"drug": "amoxicillin 1,500mg"}, level="aggressive")
     b = normalize_input({"drug": "amoxicillin 1500mg"}, level="aggressive")
     assert a != b
+
+def test_aggressive_preserves_sign_lab_result():
+    a = normalize_input({"lab": "HbsAg (+)"}, level="aggressive")
+    b = normalize_input({"lab": "HbsAg (-)"}, level="aggressive")
+    assert a != b  # positive vs negative must never collapse
+
+def test_aggressive_preserves_gram_sign():
+    a = normalize_input({"x": "gram +"}, level="aggressive")
+    b = normalize_input({"x": "gram -"}, level="aggressive")
+    assert a != b
