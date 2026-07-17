@@ -1,0 +1,7 @@
+.env
+data/real/
+outputs/
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
