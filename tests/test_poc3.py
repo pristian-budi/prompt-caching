@@ -17,8 +17,10 @@ def test_naive_allows_duplicate_rebuilds():
     build_ms is 800 rather than the old 50 on purpose: at 50ms the naive count is a
     coin flip (measured 1..16 across trials at 16 workers), so `n > 1` was an
     assertion about scheduler luck. At 800ms every worker reliably misses while the
-    first build is still running, which is also the regime a real Gemini call puts
-    us in. See poc3_stampede.DEFAULT_BUILD_MS.
+    first build is still running, so this pins the MECHANISM (a stampede is real
+    once build time dominates) — it is not a claim about how long a real Gemini
+    call actually takes, which we have not measured. See
+    poc3_stampede.DEFAULT_BUILD_MS for why that number is a labelled assumption.
     """
     n = run_stampede(get_settings().database_url, key="k-naive",
                      n_workers=8, use_lock=False, build_ms=800)

@@ -167,7 +167,7 @@ def advisory_lock(conn, key):
     try: yield
     finally: conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (key,))''')
 
-code(r'''# --- faithful synthetic corpus (mirrors fornas_rules_v2 + build_validation_prompt) ---
+code(r'''# --- synthetic corpus (fornas_rules_v2-shaped) + prompt builder ---------------
 import random
 
 _DRUGS = [("sildenafil",["50mg","100mg"]),("warfarin",["2mg","5mg"]),("insulin glargine",["100iu"]),
@@ -178,6 +178,13 @@ _DX  = ["N48.4","I10","E11.9","E11.65","I25.10","K21.9","Z79.4"]
 _REQ_POOL = ["Diagnosis sesuai indikasi FORNAS tercantum","Hasil laboratorium pendukung tersedia",
              "Resep dari dokter spesialis terkait","Tidak melebihi batas kuantitas per bulan",
              "Surat keterangan diagnosis terlampir"]
+_DOCTORS = [("dr. Andi Wijaya","Sp.PD"),("dr. Siti Rahmawati","Sp.PD"),("dr. Budi Santoso","Sp.JP"),("dr. Maya Kusuma","Sp.PD")]
+_DOC_TYPES = ["surat_diagnosis","hasil_lab","resep_sebelumnya"]
+_OCR_SENTENCES = ["Hasil pemeriksaan laboratorium menunjukkan kadar gula darah puasa 180 mg/dL.",
+    "HbA1c tercatat 8.2%, di atas target terapi yang direkomendasikan PERKENI.",
+    "Pasien didiagnosis dengan komplikasi vaskular terkait penyakit kronis.",
+    "Riwayat pengobatan menunjukkan kepatuhan terapi yang konsisten.",
+    "Dokter spesialis merekomendasikan lanjutan terapi sesuai indikasi FORNAS."]
 
 def gen_fornas_rules(n, seed=0):
     rng = random.Random(seed); out = []
@@ -191,41 +198,147 @@ def gen_fornas_rules(n, seed=0):
     return out
 
 def gen_prescription_inputs(n, dup_rate=0.0, seed=0):
+    """Direct dup_rate injection -- a MECHANISM generator (does replay() find
+    duplicates it's told exist?), not a distributional one. See
+    gen_prescription_inputs_refill_model for the de-circularized version POC 2
+    actually reports its headline from."""
     rng = random.Random(seed)
     def _one():
-        name, strengths = rng.choice(_DRUGS)
+        name, strengths = rng.choice(_DRUGS); doctor, specialty = rng.choice(_DOCTORS)
         return {"tenant_id":"hospital_A",
             "item":{"item_name":name,"qty":rng.choice([30,60,90]),"signa":rng.choice(["1x1","2x1","3x1"]),
                     "strength":rng.choice(strengths),"formulation":"tablet"},
             "patient":{"main_dx":rng.choice(_DX),"secondary_dx":rng.sample(_DX,rng.randint(0,2)),
-                       "age":rng.randint(20,80),"sex":rng.choice(_SEX)},
+                       "age":rng.randint(20,80),"sex":rng.choice(_SEX),"doctor":doctor,"doctor_specialty":specialty},
             "supporting_documents":[]}
     base_count = max(1, int(n*(1-dup_rate)))
     base = [_one() for _ in range(base_count)]; out = list(base)
     while len(out) < n: out.append(json.loads(json.dumps(rng.choice(base))))   # deep-copy a repeat
     rng.shuffle(out); return out[:n]
 
-def build_drug_prompt(rule, rx):
+def gen_prescription_inputs_refill_model(n_pairs, window_days=180, chronic_share=0.3, refill_cycle_days=30, seed=0):
+    """A claim corpus from a STATED refill-behavior model, not an injected
+    duplication rate. `chronic_share` of (patient, drug) pairs refill the SAME
+    payload every `refill_cycle_days` within `window_days`; the rest are
+    one-off. Hit rate is EMERGENT -- nobody tells this function what it will
+    be. Every parameter is a labelled ASSUMPTION (no real ClaimMind data;
+    see the walkthrough doc, Workstream 2b) -- sweep it, never quote one row."""
+    rng = random.Random(seed)
+    def _one():
+        name, strengths = rng.choice(_DRUGS); doctor, specialty = rng.choice(_DOCTORS)
+        return {"tenant_id":"hospital_A",
+            "item":{"item_name":name,"qty":rng.choice([30,60,90]),"signa":rng.choice(["1x1","2x1","3x1"]),
+                    "strength":rng.choice(strengths),"formulation":"tablet"},
+            "patient":{"main_dx":rng.choice(_DX),"secondary_dx":rng.sample(_DX,rng.randint(0,2)),
+                       "age":rng.randint(20,80),"sex":rng.choice(_SEX),"doctor":doctor,"doctor_specialty":specialty},
+            "supporting_documents":[]}
+    claims = []
+    for _ in range(n_pairs):
+        payload = _one()
+        if rng.random() < chronic_share:
+            n_refills = max(1, window_days // refill_cycle_days)
+            start = rng.randint(0, max(refill_cycle_days-1, 0))
+            for k in range(n_refills):
+                day = start + k*refill_cycle_days
+                if day >= window_days: break
+                claims.append((day, json.loads(json.dumps(payload))))   # SAME payload each refill
+        else:
+            claims.append((rng.randint(0, max(window_days-1, 0)), payload))
+    claims.sort(key=lambda c: c[0])
+    return [p for _, p in claims]
+
+def gen_context_shape(n_historical_sessions=0, n_supporting_docs=0, ocr_paragraphs=0, seed=0):
+    """Extra context blocks for the POC 1 shape grid. Counts are a controlled
+    sweep axis, not a modelled distribution -- no real claim-shape data exists
+    (out of scope, see the walkthrough doc, Workstream 2a)."""
+    rng = random.Random(seed)
+    hist = []
+    for i in range(n_historical_sessions):
+        name, strengths = rng.choice(_DRUGS)
+        hist.append({"date": f"2026-{max(1,6-i):02d}-15", "doctor": rng.choice(_DOCTORS)[0],
+                     "prescriptions": [{"item_name": name, "qty": rng.choice([30,60,90])}]})
+    docs = []
+    for i in range(n_supporting_docs):
+        docs.append({"document_type": _DOC_TYPES[i % len(_DOC_TYPES)], "date": "2026-07-18", "source": "upload",
+                    "content": " ".join(rng.choice(_OCR_SENTENCES) for _ in range(3))})
+    ocr = {}
+    if ocr_paragraphs > 0:
+        ocr["surat_diagnosis.pdf"] = " ".join(rng.choice(_OCR_SENTENCES) for _ in range(ocr_paragraphs*5))
+    return {"current_prescriptions": [], "historical_prescriptions": hist,
+            "supporting_documents": docs, "ocr_texts": ocr}
+
+def build_drug_prompt(rule, rx, current_prescriptions=(), historical_prescriptions=(),
+                      supporting_documents=(), ocr_texts=None):
+    """Vendored copy of cm-claim-validator-service's build_validation_prompt
+    SECTION STRUCTURE (read verbatim 2026-07-20) -- not a live import, so this
+    notebook stays standalone. RETRACTION: an earlier version had none of the
+    five sections below and measured ~156 tokens against a real minimum of
+    ~370 -- see the walkthrough doc, Workstream 1. All sections print even
+    when empty (matching production's literal "(tidak ada)"), which is why
+    even the emptiest call here is ~2x the old figure."""
+    ocr_texts = ocr_texts or {}
     reqs = "\n".join(f"{i}. {r}" for i, r in enumerate(rule["requirements"], 1))
     item, patient = rx["item"], rx["patient"]
+    all_rx = "\n".join(f"- {p['item_name']} qty={p['qty']} [{p.get('signa') or ''}]" for p in current_prescriptions)
+    hist_text = ""
+    for s in historical_prescriptions:
+        lines = "\n".join(f"  - {p['item_name']} qty={p['qty']}" for p in s["prescriptions"])
+        hist_text += f"\nTanggal {s['date']} (Dokter: {s.get('doctor') or '-'}):\n{lines}"
+    docs_text = ""
+    for d in supporting_documents:
+        src = f", sumber: {d['source']}" if d.get("source") else ""
+        docs_text += f"\n[{d['document_type']} — {d.get('date') or '-'}{src}]\n{d['content']}\n"
+    ocr_text = ""
+    for fn, txt in ocr_texts.items(): ocr_text += f"\n[OCR: {fn}]\n{txt}\n"
+    docs_expected = ", ".join(rule.get("docs_used", [])) or "(tidak ditentukan)"
+    diag_secondary = ", ".join(patient.get("secondary_dx", []))
     return f"""Kamu adalah validator kepatuhan resep obat terhadap Formularium Nasional (FORNAS) Indonesia.
 
 ## Obat yang Divalidasi
 Nama obat    : {item['item_name']}
 Jumlah (qty) : {item['qty']}
-Signa        : {item['signa']}
+Signa        : {item.get('signa') or '-'}
 
 ## Syarat Restriksi FORNAS (dinilai SATU PER SATU)
 {reqs}
 
+Dokumen yang diharapkan sebagai bukti: {docs_expected}
+
 ## Profil Pasien
-Usia              : {patient['age']} tahun
-Jenis kelamin     : {patient['sex']}
-Diagnosis utama   : {patient['main_dx']}
+Usia              : {patient.get('age') or '-'} tahun
+Jenis kelamin     : {patient.get('sex') or '-'}
+Dokter            : {patient.get('doctor') or '-'} ({patient.get('doctor_specialty') or '-'})
+Diagnosis utama   : {patient.get('main_dx') or '-'}
+Diagnosis sekunder: {diag_secondary or '-'}
+
+## Obat Lain dalam Resep (konteks)
+{all_rx or '(tidak ada)'}
+
+## Riwayat Resep Sebelumnya
+{hist_text or '(tidak ada)'}
+
+## Dokumen Pendukung
+{docs_text or '(tidak ada)'}
+
+## Dokumen Pendukung (OCR PDF)
+{ocr_text or '(tidak ada)'}
 
 ## Instruksi
-Nilai SETIAP syarat restriksi secara INDEPENDEN. Return JSON:
-{{"requirement_results": [{{"requirement_index": 1, "satisfied": true, "reasoning": "..."}}]}}
+Nilai SETIAP syarat restriksi di atas secara INDEPENDEN berdasarkan data pasien dan dokumen yang tersedia.
+JANGAN menggabungkan syarat, JANGAN memutuskan status akhir obat — hanya nilai per syarat.
+
+Return JSON:
+{{
+  "requirement_results": [
+    {{"requirement_index": 1, "satisfied": true, "reasoning": "penjelasan singkat dalam Bahasa Indonesia"}},
+    ...satu entri untuk SETIAP syarat bernomor di atas...
+  ],
+  "docs_used": ["jenis dokumen yang dipakai sebagai bukti"]
+}}
+
+Panduan per syarat:
+- satisfied=true : syarat terpenuhi berdasarkan bukti yang tersedia
+- satisfied=false: syarat tidak terpenuhi ATAU tidak ada bukti yang membuktikannya
 """
 
 def build_large_static_block(target_tokens=3000, seed=0):
@@ -314,15 +427,24 @@ assert _h({"x":"50%"}) != _h({"x":"50"}), "light lost the percent sign!"
 assert _h({"x":"50%"},"aggressive") == _h({"x":"50"},"aggressive"), \
     "expected aggressive to MERGE 50%/50 — hazard documentation is stale"
 print("compliance fence OK (light):  50mg!=100mg, 1.5!=15, (+)!=(-), E11.9!=E11.65, <5!=>5, 50%!=50")
-print("aggressive CONFIRMED UNSAFE:  <5 == >5 and 50% == 50 under aggressive — determination paths must use light only")''')
+print("aggressive CONFIRMED UNSAFE:  <5 == >5 and 50% == 50 under aggressive — determination paths must use light only")
+print("(these 6 are hand-picked known hazards; the repo's tests/test_fence_fuzz.py runs 300 randomly")
+print(" generated comparator/percent/ratio/sign mutations and measures aggressive collapsing 47% of them)")''')
 
 md(r'''## 3 · POC 2 — exact-match hit rate
-*How much duplicate work can we skip losslessly?* Replay a synthetic corpus (N=1000, 35% duplicated);
-each input is normalized → SHA-256 → namespaced key → looked up. A hit means Gemini is **never called**.
+*How much duplicate work can we skip losslessly?* Each input is normalized → SHA-256 → namespaced key
+→ looked up. A hit means Gemini is **never called**.
 
-> **Read the number as a proxy.** This measures *content* duplication in the synthetic corpus — an
-> order-of-magnitude upper bound on exact-match reuse, **not** a production forecast (prod keys on
-> encounter *identity* with docs/requirement hashes as guard columns).''')
+> **Retraction — the old "35.1%" number was close to tautological.** It came from a corpus built by
+> injecting `dup_rate=0.35` and then measuring `0.351` back out — that's the lookup mechanism proving
+> it isn't broken, not evidence about real duplication. The mechanism check still exists
+> (`gen_prescription_inputs`, used by the repo's tests) but is no longer the headline.
+>
+> **This cell instead simulates refill behavior** — a stated fraction of (patient, drug) pairs are
+> "chronic" and resubmit the identical claim every N days; the rest are one-off. The resulting hit
+> rate is **measured**, not injected: nobody tells the code what it will be. Every parameter below is
+> a labelled **assumption** (no real ClaimMind traffic — out of scope, see the walkthrough doc,
+> Workstream 2b) — read this as a sensitivity range, not a forecast.''')
 
 code(r'''import pandas as pd
 
@@ -335,20 +457,32 @@ def replay(conn, inputs, tenant, rule_version, model, level="light"):
         else: exact_put(conn, key, tenant, rule_version, model, h, {"stub": "answer"})
     return {"total": len(inputs), "hits": hits, "hit_rate": hits/len(inputs)}
 
+# (label, n_pairs, window_days, chronic_share, refill_cycle_days)
+REFILL_PARAM_GRID = [
+    ("low chronic share (20%), 90d cycle",    150, 180, 0.20, 90),
+    ("moderate chronic share (30%), 30d cycle",150, 180, 0.30, 30),
+    ("high chronic share (50%), 30d cycle",   150, 180, 0.50, 30),
+    ("high chronic share (50%), 14d cycle",   150, 180, 0.50, 14),
+]
+
 conn = connect(); bootstrap_schema(conn)
-inputs = gen_prescription_inputs(1000, dup_rate=0.35, seed=42)
 rows = []
-for level in ("light", "aggressive"):
+for i, (label, n_pairs, window_days, chronic_share, cycle) in enumerate(REFILL_PARAM_GRID):
     conn.execute("TRUNCATE exact_cache")
-    rows.append({"level": level, **replay(conn, inputs, "hospital_A", "fornas_v3", "gemini-2.5-flash-lite", level)})
+    # seed=42+i, NOT hash(label) -- str hash() is randomized per Python process
+    # (PYTHONHASHSEED), which would make this sweep silently non-reproducible
+    inputs = gen_prescription_inputs_refill_model(n_pairs, window_days, chronic_share, cycle, seed=42 + i)
+    r = replay(conn, inputs, "hospital_A", "fornas_v3", "gemini-2.5-flash-lite", "light")
+    rows.append({"assumption": label, "chronic_share": chronic_share, "cycle_days": cycle, **r})
 df2 = pd.DataFrame(rows); print(df2.to_string(index=False))
+print(f"\nmeasured hit rate ranges {df2['hit_rate'].min():.1%} .. {df2['hit_rate'].max():.1%} across these"
+      f" assumptions -- report the RANGE, never a single row, as 'the' hit rate.")
 
 fig, ax = plt.subplots()
-ax.bar(df2["level"], df2["hit_rate"], color=[PALETTE["implicit"], PALETTE["explicit"]])
-ax.set_ylim(0,1); ax.set_ylabel("hit rate"); ax.set_title("POC2 — exact-match hit rate (% Gemini calls avoided)")
-for i, v in enumerate(df2["hit_rate"]): ax.text(i, v+0.02, f"{v:.1%}", ha="center")
-plt.show()
-print("NOTE: light == aggressive here only because the synthetic corpus has no cosmetic text variation.")''')
+ax.barh(df2["assumption"], df2["hit_rate"], color=PALETTE["implicit"])
+ax.set_xlim(0,1); ax.set_xlabel("measured hit rate"); ax.set_title("POC2 — hit rate is a range, not a point")
+for i, v in enumerate(df2["hit_rate"]): ax.text(v+0.01, i, f"{v:.1%}", va="center")
+plt.tight_layout(); plt.show()''')
 
 md(r'''## 4 · POC 3 — cache stampede: `pg_advisory_lock` vs naive (no Redis)
 A cold-but-popular key gets N simultaneous misses. Naively, several call the model at once. With a
@@ -368,11 +502,14 @@ not by the worker count. An earlier version of this notebook ran at `build_ms=50
 "16 → 1" from a single draw of a quantity that actually varies **1–16 run to run**. The sweep below
 publishes the whole response curve so you can check that for yourself rather than take the headline.
 
-`build_ms=1500` is the default because a real Gemini validate call takes seconds and identical keys
-arrive together in a batch submit — so ClaimMind sits at build ≫ arrival, the saturated end of the
-curve. **Caveat:** 16 threads on one machine is a narrower arrival window than 16 pods behind a load
-balancer. Real traffic sits somewhere below synthetic saturation; the sweep bounds it, it does not
-measure it.''')
+**`build_ms` is a labelled assumption, not a measurement.** A repo-wide search of
+cm-claim-validator-service found no persisted, aggregated latency figure for a real drug-restriction
+Gemini call — real per-call latency IS computed live in that service but only returned in the API
+response, never logged. `1500` is a plausible-sounding round number for "a Gemini call takes seconds,"
+not something measured. Treat the **sweep below as the primary artifact** — the full curve from 25ms
+to 1500ms — not any single point on it. **Caveat:** 16 threads on one machine is also a narrower
+arrival window than 16 pods behind a load balancer; the sweep bounds the naive arm, it does not
+forecast it.''')
 
 code(r'''import threading, time
 
@@ -391,7 +528,7 @@ def _worker(database_url, key, use_lock, build_ms, wid):
     finally:
         c.close()
 
-DEFAULT_BUILD_MS = 1500   # models a real Gemini validate call; see the markdown above
+DEFAULT_BUILD_MS = 1500   # UNMEASURED assumption, not a measurement -- see the markdown above
 
 def run_stampede(database_url, key, n_workers, use_lock, build_ms=DEFAULT_BUILD_MS):
     s = connect(database_url); bootstrap_schema(s)
@@ -467,9 +604,16 @@ print(f"-> bump orphaned {inv['v1_populated']}/{inv['v1_populated']} entries; "
 
 md(r'''## 6 · POC 1 — context-cache lever-fit
 Gemini **explicit context caching** is lossless but needs a **≥2048-token reusable prefix**
-(`generateContent` only). The drug-restriction prompt measures **156 tokens** → it does **not** fit;
-the big **SNOMED/Grouper static block** (~3023 tok) does.
+(`generateContent` only).
 
+> **Retraction — "156 tokens" was measuring the wrong artifact.** The prompt builder that produced it
+> omitted five sections the real production prompt always sends (other prescriptions in the claim,
+> prior visit history, supporting documents, OCR'd documents, doctor/specialty fields) — even when
+> those sections are empty, production prints them. Verified directly against the real prompt builder:
+> the **true minimum is ~370 tokens**, not 156. The cell below reports a **shape grid**, not one point —
+> claim size is a function of how much history/documentation is attached, and the schema places **no
+> bound** on that count.
+>
 > **On the 2048 floor:** it is a **vendor product/pricing decision**, not a property of the
 > underlying mechanism. The engine-level literature (PagedAttention, SGLang/RadixAttention)
 > contains no minimum-token threshold at all — SGLang's page size is *one token*. What that
@@ -481,19 +625,48 @@ the optional live run at the bottom measures real cost if you set `GEMINI_API_KE
 
 code(r'''def cache_eligible(model, prompt_tokens): return prompt_tokens >= PRICING[model]["min_tokens"]
 
-rules = gen_fornas_rules(1, seed=1); rx = gen_prescription_inputs(1, seed=1)[0]
-drug_prompt  = build_drug_prompt(rules[0], rx)
-large_prompt = build_large_static_block(3000, seed=1) + "\n\n## CASE\nCode this encounter per the tables above."
+# (label, n_historical_sessions, n_supporting_docs, ocr_paragraphs) -- deliberately NESTED
+# (each row a superset of the previous) so token count is guaranteed non-decreasing, and
+# calibrated by direct measurement: the last row is the smallest OCR volume in this
+# progression observed to actually clear the 2048 floor.
+SHAPE_GRID = [
+    ("minimal (no history/docs/OCR)",              0, 0, 0),
+    ("+1 historical session, +1 doc",              1, 1, 0),
+    ("+2 historical sessions, +2 docs",            2, 2, 0),
+    ("+2 hist/docs, ~1 OCR page",                  2, 2, 3),
+    ("+2 hist/docs, ~3 OCR pages",                 2, 2, 8),
+    ("+2 hist/docs, ~5 OCR pages",                 2, 2, 16),
+    ("+2 hist/docs, ~6 OCR pages (crosses 2048)",  2, 2, 20),
+]
 
-print(f"{'shape':28s}{'~tokens':>9s}   explicit-cache eligible on 2.5-flash-lite?")
-for shape, prompt in [("drug_restriction", drug_prompt), ("large_block (SNOMED-like)", large_prompt)]:
+rules = gen_fornas_rules(1, seed=1); rx = gen_prescription_inputs(1, seed=1)[0]
+print(f"{'shape':45s}{'~tokens':>9s}   clears 2048 floor?")
+grid_rows = []
+for label, n_hist, n_docs, ocr in SHAPE_GRID:
+    shape = gen_context_shape(n_hist, n_docs, ocr, seed=1)
+    prompt = build_drug_prompt(rules[0], rx, **shape)
     tk = approx_token_count(prompt)
-    print(f"{shape:28s}{tk:9d}   {cache_eligible('gemini-2.5-flash-lite', tk)}")
+    eligible = cache_eligible("gemini-2.5-flash-lite", tk)
+    grid_rows.append((label, tk, eligible))
+    print(f"{label:45s}{tk:9d}   {eligible}")
+
+large_prompt = build_large_static_block(3000, seed=1) + "\n\n## CASE\nCode this encounter per the tables above."
+tk_large = approx_token_count(large_prompt)
+print(f"{'large_block (SNOMED-like)':45s}{tk_large:9d}   {cache_eligible('gemini-2.5-flash-lite', tk_large)}")
 
 print(f"\nfloor: 2048 tok (2.5) / 4096 tok (3.x)")
 print(f"context-cache breakeven: {breakeven_reuses_per_hour('gemini-2.5-flash-lite'):.1f} reuses/hour "
       f"(a hot static block must be reused this often to beat full price)")
-print("=> drug-restriction is an EXACT-MATCH story (POC2), not a context-cache story.")''')
+print("=> typical-shaped drug-restriction claims are an EXACT-MATCH story (POC2); only the heavy-OCR")
+print("   tail approaches context-cache territory, and we have no real data on how common that tail is.")
+
+fig, ax = plt.subplots()
+labels = [r[0] for r in grid_rows]; toks = [r[1] for r in grid_rows]
+colors = [PALETTE["good"] if not e else PALETTE["bad"] for _, _, e in grid_rows]
+ax.barh(labels, toks, color=colors)
+ax.axvline(2048, ls=":", color="grey"); ax.text(2048, -0.7, "2048 floor", fontsize=8, color="grey")
+ax.set_xlabel("~tokens"); ax.set_title("POC1 — prompt size is a function of claim shape, not a point")
+plt.tight_layout(); plt.show()''')
 
 code(r'''# --- OPTIONAL live cost run (needs GEMINI_API_KEY; safe to skip) --------------
 key = os.environ.get("GEMINI_API_KEY", "")
@@ -537,19 +710,29 @@ md(r'''## 8 · Evidence summary & caveats
 
 | POC | Result | Reading |
 |---|---|---|
-| **2** exact-match | **35.1%** hit (N=1000, dup=0.35) | content-dup **proxy** / upper bound, not a prod forecast |
-| **3** stampede | `pg_advisory_lock` holds rebuilds at **1**, invariant across build durations (naive: 1–16, parameter-dependent) | single-flight works, **no Redis** |
+| **2** exact-match | **hit rate ranges ~10–85%** across refill-behavior assumptions (chronic share × cycle length) — see §3 | assumption-swept **range**, not a point; no real ClaimMind traffic to calibrate against |
+| **3** stampede | `pg_advisory_lock` holds rebuilds at **1**, invariant across build durations (naive: varies with an **unmeasured** build-time assumption) | single-flight works, **no Redis** — the invariant is the real claim |
 | **5** invalidation | **0 / 100** stale served | version-in-key = structural safety |
-| **1** context-cost | drug scaffold **below** 2048 floor | exact-match is the right lever; context-cache = SNOMED/Grouper |
+| **1** context-cost | **~370–2300+ tokens** depending on claim shape (history/docs/OCR); minimal claims sit below the 2048 floor, a heavy-OCR tail can cross it | exact-match is the right lever for *typical* claims; the tail is genuinely unverified without real data |
 | **4** semantic | gated (off) | lossy → feed-only, never replace |
 
-**Caveats.** All numbers are synthetic (mechanism + order-of-magnitude, not a forecast). The POC's
-`docs_hash` omits prod's `ocr` field (slightly optimistic). POC 2 keys on **content**; prod keys on
-encounter **identity** + guard columns.
+**Two numbers were retracted this pass** (full detail in each POC's markdown above): the old "156
+tokens" measured a prompt builder missing whole production sections (real minimum ~370); the old
+"16 → 1" stampede headline was a single draw from a quantity that varies 1–16 depending on an
+unmeasured latency assumption. Both replacements are ranges/sweeps, not new point estimates — the
+qualitative conclusions (exact-match fits typical claims; single-flight genuinely holds) survive
+correction, but neither was as settled as the original numbers implied.
+
+**Caveats.** All numbers are synthetic — no ClaimMind production or Neon access was used anywhere in
+this notebook (mechanism + sensitivity range, not a forecast). The POC's `docs_hash` omits prod's
+`ocr` field (slightly optimistic). POC 2 keys on **content**; prod keys on encounter **identity** +
+guard columns. POC 1's shape-grid weights are a controlled sweep, not a modelled distribution — we
+have no data on how common each claim shape actually is.
 
 **Fix-before-production.** (i) `hashtext` is 32-bit → `hashtextextended`; (ii) replicate prod's
 identity key + `docs_hash`/`requirement_hash` guard columns; (iii) add `ocr` to the guard set;
-(iv) run POC 1 live for real context-cache cost numbers.
+(iv) run POC 1 live for real context-cache cost numbers; (v) get real ClaimMind claim-shape and
+refill-behavior data to replace POC 1/2's sensitivity ranges with calibrated estimates.
 
 **Governing rule stands:** on a determination path, replace only when **lossless**; similarity may
 feed, never replace.''')

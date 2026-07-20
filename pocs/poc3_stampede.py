@@ -31,12 +31,19 @@ def _worker(database_url: str, key: str, use_lock: bool, build_ms: int, wid: int
 #
 #     build duration / arrival window
 #
-# The old default of 50 ms put the experiment at build ~= arrival window, where only
-# a fraction of workers collide and the count swings run to run (measured 1..16 at
-# 16 workers). ClaimMind never operates there: a Gemini validate call takes seconds,
-# and identical keys arrive together in a batch submit, so build >> arrival. 1500 ms
-# models that regime. `run_sweep` publishes the full response curve so this choice
-# can be checked rather than trusted.
+# That RATIO argument is mechanism, not assumption, and holds regardless of the
+# number below.
+#
+# DEFAULT_BUILD_MS ITSELF IS AN UNMEASURED ASSUMPTION, NOT A MEASUREMENT. A
+# repo-wide search of cm-claim-validator-service (2026-07-20) found no
+# persisted, aggregated latency figure for a real drug-restriction Gemini call
+# anywhere — real per-call latency IS computed live in that service
+# (validation_service.py, `llm_ms`) but only returned in the API response, never
+# logged. 1500 is a plausible-sounding round number for "a Gemini call takes
+# seconds," not something we measured. Treat it as one illustrative point on
+# `run_sweep`'s curve, never as a calibrated default on its own — `run_sweep` is
+# the primary artifact; this constant only picks which single number
+# `run_stampede` uses when a sweep isn't being run.
 DEFAULT_BUILD_MS = 1500
 
 
@@ -65,15 +72,22 @@ def run_stampede(database_url: str, key: str, n_workers: int,
 
 
 def run_sweep(database_url: str, n_workers: int = 16,
-              build_ms_values: tuple[int, ...] = (50, 200, 800, 1500),
+              build_ms_values: tuple[int, ...] = (25, 50, 200, 800, 1500),
               trials: int = 3) -> list[dict]:
-    """Naive rebuild count vs build duration, with the locked arm as control.
+    """THE PRIMARY ARTIFACT for POC 3's naive arm — not DEFAULT_BUILD_MS.
 
-    The point of publishing the whole curve rather than one setting: the naive arm
-    is a *response to a parameter*, so a single number can be made to say anything
-    by choosing that parameter. Reporting every duration tried — including the ones
-    where the naive arm looks harmless — is what makes DEFAULT_BUILD_MS auditable
-    instead of merely asserted.
+    The naive arm is a *response to a parameter we never measured*, so a
+    single number (e.g. "at 1500ms, naive=16") can be made to say anything by
+    choosing that parameter, and would misrepresent an assumption as a
+    finding. Reporting every duration tried — including the low end, where
+    the naive arm looks nearly harmless — is what makes the claim honest:
+    read this as "here is the shape of the risk as a function of an
+    unmeasured latency," not "here is what will happen in production."
+
+    The locked arm is the opposite kind of claim and is reported the same way
+    for a different reason: it is invariant (1, always) at EVERY setting
+    tried, which is what makes it a mechanism-tier claim rather than a
+    distributional one — no amount of sweeping made it move.
 
     The naive arm is returned as all `trials` values, never a mean: it is a
     high-variance quantity and an average would hide the spread that is the
