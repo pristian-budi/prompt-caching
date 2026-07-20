@@ -8,8 +8,17 @@ def sha256_hex(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()
 
 
-def namespaced_key(tenant_id: str, rule_version: str, model: str, input_sha256: str) -> str:
-    return f"{tenant_id}:{rule_version}:{model}:{input_sha256}"
+def namespaced_key(tenant_id: str, rule_version: str, model: str, input_sha256: str,
+                   level: str = "light") -> str:
+    """`tenant : rule_version : model : level : sha256`.
+
+    `level` is in the key on purpose. `aggressive` normalization can merge
+    clinically opposite inputs (`potassium <5` / `potassium >5` both collapse to
+    `potassium 5`), so a row written under one level must never be reachable by a
+    probe at another. Without this segment the two are byte-indistinguishable in
+    `exact_cache` and a light probe can be served an aggressive-merged verdict.
+    """
+    return f"{tenant_id}:{rule_version}:{model}:{level}:{input_sha256}"
 
 
 def requirement_hash(requirements: list[str], logic: str) -> str:

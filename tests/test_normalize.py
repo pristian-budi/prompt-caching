@@ -51,3 +51,36 @@ def test_aggressive_preserves_gram_sign():
     a = normalize_input({"x": "gram +"}, level="aggressive")
     b = normalize_input({"x": "gram -"}, level="aggressive")
     assert a != b
+
+# --- the class `aggressive` genuinely destroys -------------------------------
+# normalize.py strips [^\w\s.,+-], which deletes < > % / — all clinically
+# meaningful. These tests assert the DAMAGE rather than pretending it is absent:
+# `light` must preserve the distinction, `aggressive` is documented to lose it.
+# That is precisely why `aggressive` is barred from determination paths and why
+# the level is part of the cache key (keys.namespaced_key).
+
+def test_light_preserves_comparators():
+    a = normalize_input({"lab": "potassium <5"}, level="light")
+    b = normalize_input({"lab": "potassium >5"}, level="light")
+    assert a != b  # opposite clinical meaning must survive on the safe level
+
+def test_aggressive_DESTROYS_comparators():
+    """Documents the hazard: < and > are stripped, so <5 and >5 merge."""
+    a = normalize_input({"lab": "potassium <5"}, level="aggressive")
+    b = normalize_input({"lab": "potassium >5"}, level="aggressive")
+    assert a == b, "expected aggressive to merge comparators — hazard doc is stale"
+
+def test_light_preserves_percent():
+    a = normalize_input({"x": "50%"}, level="light")
+    b = normalize_input({"x": "50"}, level="light")
+    assert a != b
+
+def test_aggressive_DESTROYS_percent():
+    a = normalize_input({"x": "50%"}, level="aggressive")
+    b = normalize_input({"x": "50"}, level="aggressive")
+    assert a == b, "expected aggressive to merge percent — hazard doc is stale"
+
+def test_light_preserves_slash_ratio():
+    a = normalize_input({"bp": "120/80"}, level="light")
+    b = normalize_input({"bp": "12080"}, level="light")
+    assert a != b

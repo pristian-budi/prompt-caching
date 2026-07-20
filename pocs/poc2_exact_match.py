@@ -11,7 +11,9 @@ def replay(conn, inputs: list[dict[str, Any]], tenant: str, rule_version: str,
     for payload in inputs:
         norm = normalize_input(payload, level=level)
         h = sha256_hex(norm)
-        key = namespaced_key(tenant, rule_version, model, h)
+        # level is part of the key: an aggressive-written row must never be
+        # reachable by a light probe (aggressive can merge <5 / >5).
+        key = namespaced_key(tenant, rule_version, model, h, level=level)
         if db.exact_get(conn, key) is not None:
             hits += 1
         else:

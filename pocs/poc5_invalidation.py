@@ -11,16 +11,16 @@ def run_invalidation(conn, inputs: list[dict[str, Any]], tenant: str, model: str
 
     # populate under old_version
     for h in hashes:
-        db.exact_put(conn, namespaced_key(tenant, old_version, model, h),
+        db.exact_put(conn, namespaced_key(tenant, old_version, model, h, level="light"),
                      tenant, old_version, model, h, {"verdict": "APPROVED", "ver": old_version})
     v1_populated = sum(
-        db.exact_get(conn, namespaced_key(tenant, old_version, model, h)) is not None
+        db.exact_get(conn, namespaced_key(tenant, old_version, model, h, level="light")) is not None
         for h in hashes
     )
 
     # after bump: every lookup under new_version misses (orphaned by key)
     v2_hits = sum(
-        db.exact_get(conn, namespaced_key(tenant, new_version, model, h)) is not None
+        db.exact_get(conn, namespaced_key(tenant, new_version, model, h, level="light")) is not None
         for h in hashes
     )
 

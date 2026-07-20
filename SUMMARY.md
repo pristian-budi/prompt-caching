@@ -1,6 +1,8 @@
 # Caching POC — Evidence Summary (go/no-go)
 
-Generated from the notebooks in `notebooks/`. Charts in `outputs/`.
+Generated from `Caching_POC_Colab.ipynb` (charts render inline in the notebook).
+The per-POC `notebooks/` and `outputs/` directories this line used to reference were
+removed in the consolidation to a single self-contained notebook.
 
 ## The lever-fit map (POC 1)
 **PENDING** — awaiting live API run (needs `GEMINI_API_KEY`); notebook authored.
@@ -30,7 +32,23 @@ API key and have not been run -- do not treat any number here as measured.
   NOT determination-safe; never gate a determination on it.
 
 ## Production-safety (POC 3 + POC 5)
-- Stampede: 16-way contention -> **16** rebuilds naive vs **1** with `pg_advisory_lock`. No Redis.
+- Stampede: with `pg_advisory_lock`, 16-way contention produces **1** rebuild --
+  **invariant across every build duration tested (50/200/800/1500ms) and every trial**.
+  That invariance is the claim the "no Redis" recommendation rests on.
+- **Correction (was: "16 rebuilds naive vs 1").** The naive arm is not a constant. A
+  worker only joins the stampede if it misses while the first build is still running,
+  so duplicate rebuilds track `build duration / arrival window`, not worker count.
+  The notebook's committed sweep (16 workers, 3 trials x 5 durations) observed naive counts
+  of **5-16** across 25-1500ms -- varying both with duration and run to run at a fixed
+  duration, with individual trials as low as **1** seen in wider ad-hoc testing. The
+  previously reported "16" was a single draw from that spread quoted as a fixed result.
+  The naive arm is stochastic -- re-running the sweep reproduces its *shape* (near-saturation
+  once build >> arrival window, well below it when they are comparable), not its exact values. The naive arm is now reported as a swept range (see the POC 3 cell), and the
+  simulated build defaults to 1500ms because a real Gemini validate call takes seconds
+  and identical keys arrive together in a batch submit -- i.e. build >> arrival window.
+  **Caveat:** 16 threads on one host is a narrower arrival window than 16 pods behind a
+  load balancer, so production sits below synthetic saturation; the sweep bounds the
+  naive arm, it does not forecast it.
   **Caveat:** the advisory-lock key is a 32-bit `hashtext` -- at production keyspace
   scale, guard against hash collisions falsely serializing distinct keys.
 - Invalidation: a `rule_version` bump orphaned **100/100** stale entries, **0** served,

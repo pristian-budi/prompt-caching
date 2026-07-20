@@ -7,7 +7,25 @@ def test_sha256_stable():
 
 def test_namespaced_key_shape():
     k = namespaced_key("tenantA", "v3", "gemini-2.5-flash-lite", "deadbeef")
-    assert k == "tenantA:v3:gemini-2.5-flash-lite:deadbeef"
+    assert k == "tenantA:v3:gemini-2.5-flash-lite:light:deadbeef"
+
+def test_key_isolates_normalization_level():
+    """A row written under `aggressive` must be unreachable by a `light` probe.
+
+    Without the level segment the two are byte-indistinguishable in exact_cache,
+    so a light caller could be served an aggressive-merged verdict (e.g. the
+    <5 / >5 collapse in test_normalize).
+    """
+    light = namespaced_key("t", "v1", "m", "samehash", level="light")
+    aggr = namespaced_key("t", "v1", "m", "samehash", level="aggressive")
+    assert light != aggr
+
+def test_namespace_completeness_each_component_matters():
+    base = dict(tenant_id="t", rule_version="v1", model="m", input_sha256="h", level="light")
+    k = namespaced_key(**base)
+    for field, other in [("tenant_id", "t2"), ("rule_version", "v2"),
+                         ("model", "m2"), ("input_sha256", "h2"), ("level", "aggressive")]:
+        assert namespaced_key(**{**base, field: other}) != k, f"{field} does not affect the key"
 
 def test_requirement_hash_stable_and_logic_sensitive():
     a = requirement_hash(["r1", "r2"], "AND")

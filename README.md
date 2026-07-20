@@ -41,7 +41,7 @@ uv run pytest               # 39 tests
 | `poc_common/` | The library — normalization, keys, store, synth corpus, Gemini client, pricing. Read this to understand *how*. |
 | `pocs/` | The experiment bodies, kept as importable modules **so they can be tested**. |
 | `tests/` | **39 tests.** The executable proof that the safety fence holds. |
-| `tools/build_colab_notebook.py` | Regenerates the Colab notebook. Keeps it reproducible rather than hand-maintained. |
+| `tools/build_colab_notebook.py` | Emits the Colab notebook. ⚠️ It **re-declares** the library as string literals rather than deriving it from `poc_common/` — see the drift warning below. |
 | `SUMMARY.md` | The go/no-go evidence summary. |
 
 ### Why the logic isn't only in the notebook
@@ -61,8 +61,14 @@ that turned `1.5mg` into `15mg` (a 10× dose error) and one that collapsed `(+)`
 serology. A notebook alone would have shipped both silently. On a determination path that
 is the difference between a cost optimization and a clinical incident.
 
-The notebook mirrors this library for distribution; regenerate it with
-`uv run python tools/build_colab_notebook.py` rather than editing it by hand.
+> ⚠️ **Known defect — the notebook is a second copy, not a derivation.**
+> `tools/build_colab_notebook.py` does **not** import `poc_common/`; it re-types the library as
+> string literals. So the library genuinely exists **twice** and the two can drift — they already
+> have (`generate()` streaming vs non-streaming; a stale token figure). The generator also writes
+> its output **unconditionally**, with no `--check` or dry-run, and emits `"outputs": []` — so
+> running it **overwrites the committed Run-all evidence**. Treat it as a scaffold, not a source of
+> truth, and re-run the notebook after regenerating. Making it derive from `poc_common/` is the
+> real fix and is still open.
 
 ---
 
@@ -72,7 +78,7 @@ The notebook mirrors this library for distribution; regenerate it with
 |---|---|---|
 | 1 | Does explicit context caching fit this prompt? | Drug prompt **156 tok** ⇒ *ineligible* (2048 floor); large block **3023 tok** ⇒ eligible. Breakeven **11.1 reuses/hr**. Live \$ figures pending an API key. |
 | 2 | How much work is losslessly skippable? | **35.1%** hit rate — a *content-duplication proxy / upper bound*, **not** a production forecast. |
-| 3 | Single-flight without Redis? | 16 concurrent workers: **16 → 1** model call, via `pg_advisory_lock`. |
+| 3 | Single-flight without Redis? | `pg_advisory_lock` pins rebuilds at **1 — invariant** across every build duration and trial. The naive arm is stochastic and rises with build duration — the notebook's committed sweep observed **5–16** across 25–1500 ms (lower values occur at short builds). It is motivation, not a headline: re-running reproduces the shape, not the numbers. |
 | 5 | Can a rule change serve a stale verdict? | **0 / 100**. Version-in-key orphans everything atomically. |
 | 4 | Semantic caching | **Gated and deliberately unimplemented** — lossy, so it may feed but never replace. |
 

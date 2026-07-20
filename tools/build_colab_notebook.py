@@ -100,8 +100,11 @@ def normalize_input(payload: dict, level: str = "light") -> str:
 def sha256_hex(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()
 
-def namespaced_key(tenant_id, rule_version, model, input_sha256) -> str:
-    return f"{tenant_id}:{rule_version}:{model}:{input_sha256}"
+def namespaced_key(tenant_id, rule_version, model, input_sha256, level="light") -> str:
+    # `level` is IN the key on purpose: aggressive normalization can merge
+    # clinically opposite inputs (potassium <5 / >5 both become "potassium 5"),
+    # so an aggressive-written row must never be reachable by a light probe.
+    return f"{tenant_id}:{rule_version}:{model}:{level}:{input_sha256}"
 
 def requirement_hash(requirements, logic) -> str:
     return sha256_hex(json.dumps({"requirements": requirements, "logic": logic},
@@ -257,15 +260,22 @@ def create_cache(client, model, static_block, ttl_seconds=3600, system_instructi
     return client.caches.create(model=model, config=types.CreateCachedContentConfig(
         contents=[static_block], system_instruction=system_instruction, ttl=f"{ttl_seconds}s")).name
 def generate(client, model, prompt, cached_content=None, response_json=True):
+    """Streaming call so we can capture true time-to-first-token (matches poc_common/gemini.py)."""
+    import time
     from google.genai import types
     cfg = types.GenerateContentConfig(cached_content=cached_content,
         response_mime_type="application/json" if response_json else None)
-    r = client.models.generate_content(model=model, contents=prompt, config=cfg)
-    u = r.usage_metadata
-    return {"text": r.text,
+    t0 = time.perf_counter(); ttft = None; chunks = []; u = None
+    for chunk in client.models.generate_content_stream(model=model, contents=prompt, config=cfg):
+        if ttft is None: ttft = time.perf_counter() - t0
+        if chunk.text: chunks.append(chunk.text)
+        if getattr(chunk, "usage_metadata", None): u = chunk.usage_metadata
+    latency = time.perf_counter() - t0
+    return {"text": "".join(chunks),
             "prompt_tokens":     getattr(u,"prompt_token_count",0) or 0,
             "cached_tokens":     getattr(u,"cached_content_token_count",0) or 0,
-            "candidates_tokens": getattr(u,"candidates_token_count",0) or 0}
+            "candidates_tokens": getattr(u,"candidates_token_count",0) or 0,
+            "ttft_s": round(ttft or latency, 3), "latency_s": round(latency, 3)}
 
 PALETTE = {"none":"#8B93A3","implicit":"#4FC3E8","explicit":"#F5A623","good":"#2E9E7B","bad":"#E1635A"}
 plt.rcParams.update({"figure.figsize":(8,4.5),"figure.dpi":110,"font.family":"monospace",
@@ -292,7 +302,19 @@ assert _h({"s":"HbsAg (+)"},"aggressive") != _h({"s":"HbsAg (-)"},"aggressive"),
 assert _h({"s":"Sildenafil  50MG"}) == _h({"s":"sildenafil 50mg"}), "light normalization broke!"
 # 5) ICD one-character difference stays distinct (E11.9 vs E11.65)
 assert _h({"dx":"E11.9"}) != _h({"dx":"E11.65"}), "ICD near-miss collided!"
-print("compliance fence OK:  50mg!=100mg, 1.5!=15, (+)!=(-), E11.9!=E11.65, casefold-equal merges")''')
+# 6) THE CLASS `aggressive` GENUINELY DESTROYS. _PUNCT strips [^\w\s.,+-], which
+#    deletes < > % / — all clinically meaningful. We assert the DAMAGE rather than
+#    pretend it is absent: light must preserve it, aggressive is KNOWN to lose it.
+#    This is why aggressive is barred from determination paths, and why the
+#    normalization level is part of the cache key (see namespaced_key above).
+assert _h({"lab":"potassium <5"}) != _h({"lab":"potassium >5"}), "light lost the comparator!"
+assert _h({"lab":"potassium <5"},"aggressive") == _h({"lab":"potassium >5"},"aggressive"), \
+    "expected aggressive to MERGE <5/>5 — hazard documentation is stale"
+assert _h({"x":"50%"}) != _h({"x":"50"}), "light lost the percent sign!"
+assert _h({"x":"50%"},"aggressive") == _h({"x":"50"},"aggressive"), \
+    "expected aggressive to MERGE 50%/50 — hazard documentation is stale"
+print("compliance fence OK (light):  50mg!=100mg, 1.5!=15, (+)!=(-), E11.9!=E11.65, <5!=>5, 50%!=50")
+print("aggressive CONFIRMED UNSAFE:  <5 == >5 and 50% == 50 under aggressive — determination paths must use light only")''')
 
 md(r'''## 3 · POC 2 — exact-match hit rate
 *How much duplicate work can we skip losslessly?* Replay a synthetic corpus (N=1000, 35% duplicated);
@@ -307,7 +329,8 @@ code(r'''import pandas as pd
 def replay(conn, inputs, tenant, rule_version, model, level="light"):
     hits = 0
     for p in inputs:
-        h = sha256_hex(normalize_input(p, level)); key = namespaced_key(tenant, rule_version, model, h)
+        h = sha256_hex(normalize_input(p, level))
+        key = namespaced_key(tenant, rule_version, model, h, level=level)
         if exact_get(conn, key) is not None: hits += 1
         else: exact_put(conn, key, tenant, rule_version, model, h, {"stub": "answer"})
     return {"total": len(inputs), "hits": hits, "hit_rate": hits/len(inputs)}
@@ -328,8 +351,28 @@ plt.show()
 print("NOTE: light == aggressive here only because the synthetic corpus has no cosmetic text variation.")''')
 
 md(r'''## 4 · POC 3 — cache stampede: `pg_advisory_lock` vs naive (no Redis)
-A cold-but-popular key gets N simultaneous misses. Naively, all N call the model. With a
-`pg_advisory_lock(hashtext(key))` + re-check, exactly **one** builds and the rest read the fresh row.''')
+A cold-but-popular key gets N simultaneous misses. Naively, several call the model at once. With a
+`pg_advisory_lock(hashtext(key))` + re-check, exactly **one** builds and the rest read the fresh row.
+
+**Read the two arms differently — they are not equally solid.**
+
+The *locked* arm is an **invariant**: 1 rebuild, at every build duration, in every trial. That is the
+claim the go/no-go rests on, because it is what says *no Redis*.
+
+The *naive* arm is **a response to a parameter**, not a constant. A worker only joins the stampede if
+it misses while the first build is still running, so the duplicate count is governed by
+
+$$\text{duplicate rebuilds} \;\sim\; f\!\left(\frac{\text{build duration}}{\text{arrival window}}\right)$$
+
+not by the worker count. An earlier version of this notebook ran at `build_ms=50` and reported
+"16 → 1" from a single draw of a quantity that actually varies **1–16 run to run**. The sweep below
+publishes the whole response curve so you can check that for yourself rather than take the headline.
+
+`build_ms=1500` is the default because a real Gemini validate call takes seconds and identical keys
+arrive together in a batch submit — so ClaimMind sits at build ≫ arrival, the saturated end of the
+curve. **Caveat:** 16 threads on one machine is a narrower arrival window than 16 pods behind a load
+balancer. Real traffic sits somewhere below synthetic saturation; the sweep bounds it, it does not
+measure it.''')
 
 code(r'''import threading, time
 
@@ -348,7 +391,9 @@ def _worker(database_url, key, use_lock, build_ms, wid):
     finally:
         c.close()
 
-def run_stampede(database_url, key, n_workers, use_lock, build_ms=50):
+DEFAULT_BUILD_MS = 1500   # models a real Gemini validate call; see the markdown above
+
+def run_stampede(database_url, key, n_workers, use_lock, build_ms=DEFAULT_BUILD_MS):
     s = connect(database_url); bootstrap_schema(s)
     s.execute("DELETE FROM rebuild_log WHERE cache_key=%s", (key,))
     s.execute("DELETE FROM exact_cache WHERE cache_key=%s", (key,)); s.close()
@@ -361,15 +406,42 @@ def run_stampede(database_url, key, n_workers, use_lock, build_ms=50):
     c.close(); return n
 
 url = os.environ["DATABASE_URL"]; N = 16
-naive  = run_stampede(url, "k-naive",  N, use_lock=False)
-locked = run_stampede(url, "k-locked", N, use_lock=True)
-print(f"{N} concurrent workers, one cold key:   naive rebuilds = {naive}   |   locked rebuilds = {locked}")
+
+# --- the sweep: naive is a curve, locked is a flat line -----------------------
+# Every duration tried is printed, including the ones where the naive arm looks
+# harmless. That is the point: it makes the choice of default auditable.
+rows = []
+for ms in (25, 50, 200, 800, 1500):   # 25ms included so the curve probes its own low end
+    naive_t  = [run_stampede(url, f"sw-n-{ms}-{i}", N, use_lock=False, build_ms=ms) for i in range(3)]
+    locked_t = [run_stampede(url, f"sw-l-{ms}-{i}", N, use_lock=True,  build_ms=ms) for i in range(3)]
+    rows.append({"build_ms": ms, "naive_trials": naive_t, "locked_trials": locked_t})
+
+print(f"{N} concurrent workers, one cold key — 3 trials each\n")
+print(f"{'build_ms':>9} | {'naive rebuilds':>18} | {'locked':>14}")
+print("-" * 49)
+for r in rows:
+    print(f"{r['build_ms']:>9} | {str(r['naive_trials']):>18} | {str(r['locked_trials']):>14}")
+
+locked_all = [v for r in rows for v in r["locked_trials"]]
+naive_all = [v for r in rows for v in r["naive_trials"]]
+print(f"\nlocked arm: {len(locked_all)} runs, all values == 1 -> {set(locked_all) == {1}}")
+print(f"naive arm : {len(naive_all)} runs, observed {min(naive_all)}..{max(naive_all)} rebuilds")
+print("            -> a RANGE, not a constant. It is stochastic: any single run is one")
+print("               sample, so re-running this cell will not reproduce these exact numbers.")
 
 fig, ax = plt.subplots()
-ax.bar(["naive", "pg_advisory_lock"], [naive, locked], color=[PALETTE["bad"], PALETTE["good"]])
-ax.set_ylabel("model rebuilds"); ax.set_title(f"POC3 — stampede control ({N} workers -> rebuilds)")
-for i, v in enumerate([naive, locked]): ax.text(i, v+0.2, str(v), ha="center")
-plt.show()
+xs = [r["build_ms"] for r in rows]
+ax.plot(xs, [max(r["naive_trials"]) for r in rows], "o-", color=PALETTE["bad"], label="naive (max of 3)")
+ax.plot(xs, [min(r["naive_trials"]) for r in rows], "o--", color=PALETTE["bad"], alpha=.45, label="naive (min of 3)")
+ax.fill_between(xs, [min(r["naive_trials"]) for r in rows], [max(r["naive_trials"]) for r in rows],
+                color=PALETTE["bad"], alpha=.12)
+ax.plot(xs, [max(r["locked_trials"]) for r in rows], "s-", color=PALETTE["good"], label="pg_advisory_lock")
+ax.axhline(N, ls=":", lw=1, color="grey"); ax.text(xs[0], N + .3, f"saturation (N={N})", fontsize=8, color="grey")
+ax.set_xscale("log"); ax.set_xticks(xs); ax.set_xticklabels([str(x) for x in xs])
+ax.set_xlabel("simulated build duration (ms, log scale)"); ax.set_ylabel("model rebuilds")
+ax.set_title(f"POC3 — stampede severity is a function of build duration ({N} workers)")
+ax.legend(); plt.show()
+
 print("Fix-before-prod: hashtext() is 32-bit -> use hashtextextended() at production keyspace scale.")''')
 
 md(r'''## 5 · POC 5 — version-in-key invalidation
@@ -379,10 +451,10 @@ row unreachable atomically — a prompt/ruleset change can never serve a stale d
 code(r'''def run_invalidation(conn, inputs, tenant, model, old_version, new_version):
     hashes = [sha256_hex(normalize_input(p, "light")) for p in inputs]
     for h in hashes:  # populate under old_version
-        exact_put(conn, namespaced_key(tenant, old_version, model, h),
+        exact_put(conn, namespaced_key(tenant, old_version, model, h, level="light"),
                   tenant, old_version, model, h, {"verdict": "APPROVED", "ver": old_version})
-    v1 = sum(exact_get(conn, namespaced_key(tenant, old_version, model, h)) is not None for h in hashes)
-    v2 = sum(exact_get(conn, namespaced_key(tenant, new_version, model, h)) is not None for h in hashes)
+    v1 = sum(exact_get(conn, namespaced_key(tenant, old_version, model, h, level="light")) is not None for h in hashes)
+    v2 = sum(exact_get(conn, namespaced_key(tenant, new_version, model, h, level="light")) is not None for h in hashes)
     present = conn.execute("SELECT count(*) AS n FROM exact_cache WHERE rule_version=%s",
                            (old_version,)).fetchone()["n"]
     return {"v1_populated": v1, "v2_hits_before_build": v2, "v1_rows_still_present": present}
@@ -395,8 +467,16 @@ print(f"-> bump orphaned {inv['v1_populated']}/{inv['v1_populated']} entries; "
 
 md(r'''## 6 · POC 1 — context-cache lever-fit
 Gemini **explicit context caching** is lossless but needs a **≥2048-token reusable prefix**
-(`generateContent` only). The drug-restriction scaffold is ~400 tokens → it does **not** fit; the
-big **SNOMED/Grouper static block** does. This cell proves the fit deterministically (no key needed);
+(`generateContent` only). The drug-restriction prompt measures **156 tokens** → it does **not** fit;
+the big **SNOMED/Grouper static block** (~3023 tok) does.
+
+> **On the 2048 floor:** it is a **vendor product/pricing decision**, not a property of the
+> underlying mechanism. The engine-level literature (PagedAttention, SGLang/RadixAttention)
+> contains no minimum-token threshold at all — SGLang's page size is *one token*. What that
+> literature *does* establish is the **contiguous-prefix** requirement: KV reuse depends only on
+> prefix tokens, so a shared *middle* segment is worthless.
+
+This cell proves the fit deterministically (no key needed);
 the optional live run at the bottom measures real cost if you set `GEMINI_API_KEY`.''')
 
 code(r'''def cache_eligible(model, prompt_tokens): return prompt_tokens >= PRICING[model]["min_tokens"]
@@ -458,7 +538,7 @@ md(r'''## 8 · Evidence summary & caveats
 | POC | Result | Reading |
 |---|---|---|
 | **2** exact-match | **35.1%** hit (N=1000, dup=0.35) | content-dup **proxy** / upper bound, not a prod forecast |
-| **3** stampede | **16 → 1** rebuild with `pg_advisory_lock` | single-flight works, **no Redis** |
+| **3** stampede | `pg_advisory_lock` holds rebuilds at **1**, invariant across build durations (naive: 1–16, parameter-dependent) | single-flight works, **no Redis** |
 | **5** invalidation | **0 / 100** stale served | version-in-key = structural safety |
 | **1** context-cost | drug scaffold **below** 2048 floor | exact-match is the right lever; context-cache = SNOMED/Grouper |
 | **4** semantic | gated (off) | lossy → feed-only, never replace |
