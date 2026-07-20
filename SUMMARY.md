@@ -7,7 +7,8 @@ Generated from the notebooks in `notebooks/`. Charts in `outputs/`.
 Code (`pocs/poc1_context_cost.py`, `tests/test_poc1.py`) and the notebook
 (`notebooks/POC1_context_cost.ipynb`) are complete and cover the full arm matrix
 (2 shapes x 3 cache modes x 2 models), including the deterministic
-`cache_eligible()` check that the drug-restriction scaffold (~400 tokens) falls
+`cache_eligible()` check that the drug-restriction prompt (measured 156 tokens; an early
+design estimate said ~400) falls
 below the 2048-token explicit-cache floor on `gemini-2.5-flash-lite`. The actual
 cost-reduction percentages and breakeven-reuses/hour figure require a live Gemini
 API key and have not been run -- do not treat any number here as measured.
